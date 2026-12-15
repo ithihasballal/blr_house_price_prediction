@@ -1,0 +1,14 @@
+# Virtual environment
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Generated files
+data/processed/
+models/
+*_output.txt
+
+# VS Code settings
+.vscode/
