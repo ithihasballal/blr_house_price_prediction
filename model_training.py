@@ -5,6 +5,8 @@
 # PART 1: Simple Linear Regression, Multiple Linear Regression
 # PART 2: Ridge, Lasso, ElasticNet (with GridSearchCV tuning)
 # PART 3: Decision Tree, Random Forest (feature importance instead of coefficients)
+# PART 4: Bagging, Extra Trees, AdaBoost
+# PART 5: Gradient Boosting, XGBoost, LightGBM (with SHAP values)
 #
 # How every model is trained here:
 #   1. Load the train/test files made by feature_engineering.py
@@ -28,8 +30,16 @@ from sklearn.model_selection import KFold, cross_val_score, GridSearchCV, Random
 from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.linear_model import LinearRegression, Ridge, Lasso, ElasticNet
 from sklearn.tree import DecisionTreeRegressor, plot_tree, export_text
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import (RandomForestRegressor, BaggingRegressor,
+                              ExtraTreesRegressor, AdaBoostRegressor,
+                              GradientBoostingRegressor)
 from sklearn.inspection import permutation_importance
+
+from xgboost import XGBRegressor
+from lightgbm import LGBMRegressor
+import shap
+
+from feature_engineering import NUMERIC_COLS
 
 from feature_engineering import build_preprocessor
 
@@ -37,6 +47,12 @@ import warnings
 warnings.filterwarnings("ignore")
 
 RANDOM_STATE = 42
+
+# Which parts to run. Training everything takes several minutes,
+# so you can run only the part you are working on, e.g. RUN_PARTS = [4]
+# Results of older runs are kept in model_comparison.csv
+RUN_PARTS = [5]
+
 MODEL_FOLDER = "models"
 PLOT_FOLDER = "outputs/model_plots"
 RESULT_FOLDER = "outputs/results"
@@ -683,6 +699,401 @@ def train_random_forest(X_train, X_test, y_train, y_test):
     return best_model
 
 
+# ------------------------------------------------------------
+# MODEL 8: Bagging Regressor
+# ------------------------------------------------------------
+# Bagging = Bootstrap AGGregatING
+#   1. Make many copies of the base model (here: a decision tree)
+#   2. Each copy is trained on a random bootstrap sample of the train data
+#   3. Prediction = average of all copies
+#
+# Difference from Random Forest:
+#   Random Forest picks random features at EVERY SPLIT inside a tree.
+#   Bagging (here) gives each tree a random set of features once, at the start,
+#   and the tree uses only those features for all its splits.
+#   With max_features = 1.0 every tree sees all features, so trees are more
+#   similar to each other than in a Random Forest.
+def bagging_feature_importance(model):
+    # BaggingRegressor has no feature_importances_, so we take the average
+    # of the importances of all its trees (each tree may use different columns)
+    bag = model.regressor_.named_steps["model"]
+    n_features = len(get_feature_names(model))
+    total = np.zeros(n_features)
+    for tree, cols in zip(bag.estimators_, bag.estimators_features_):
+        total[cols] += tree.feature_importances_
+    return total / len(bag.estimators_)
+
+
+def train_bagging(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 8: BAGGING REGRESSOR")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(),
+                       BaggingRegressor(estimator=DecisionTreeRegressor(),
+                                        random_state=RANDOM_STATE, n_jobs=-1))
+    param_grid = {
+        "regressor__model__n_estimators": [50, 100, 200],
+        "regressor__model__max_samples": [0.5, 0.7, 1.0],    # % of rows for each tree
+        "regressor__model__max_features": [0.5, 0.7, 1.0],   # % of columns for each tree
+    }
+    search = tune_model_random("Bagging", model, param_grid, X_train, y_train, n_iter=10)
+    best_model = search.best_estimator_
+
+    bag = best_model.regressor_.named_steps["model"]
+    print("Number of trees:", len(bag.estimators_))
+    print("Each tree uses", len(bag.estimators_features_[0]), "out of",
+          len(get_feature_names(best_model)), "columns")
+
+    # Bagging has no built-in importance, so we calculate it ourselves
+    # and put it into the tree so show_feature_importance() can use it
+    bag.feature_importances_ = bagging_feature_importance(best_model)
+    show_feature_importance("Bagging", best_model)
+
+    evaluate_model("Bagging", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(search)
+    show_permutation_importance("Bagging", best_model, X_test, y_test)
+    save_model(best_model, "bagging.pkl")
+    return best_model
+
+
+# ------------------------------------------------------------
+# MODEL 9: Extra Trees Regressor (Extremely Randomized Trees)
+# ------------------------------------------------------------
+# Very similar to Random Forest, with 2 differences:
+#   1. Split points are chosen RANDOMLY. For each feature it picks a random
+#      threshold (between min and max) and then chooses the best of these
+#      random splits. Random Forest searches for the best threshold.
+#   2. By default no bootstrap -> every tree sees the full train data.
+# More randomness -> trees are more different -> less overfitting,
+# and it is faster because it doesn't search for the best threshold.
+def train_extra_trees(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 9: EXTRA TREES REGRESSOR")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(),
+                       ExtraTreesRegressor(random_state=RANDOM_STATE, n_jobs=-1))
+    param_grid = {
+        "regressor__model__n_estimators": [100, 200, 300],
+        "regressor__model__max_depth": [None, 15, 25],
+        "regressor__model__min_samples_leaf": [1, 2, 4],
+        "regressor__model__max_features": [0.3, 0.5, 1.0],
+    }
+    search = tune_model_random("Extra Trees", model, param_grid, X_train, y_train, n_iter=12)
+    best_model = search.best_estimator_
+
+    show_feature_importance("Extra Trees", best_model)
+
+    evaluate_model("Extra Trees", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(search)
+    show_permutation_importance("Extra Trees", best_model, X_test, y_test)
+    save_model(best_model, "extra_trees.pkl")
+    return best_model
+
+
+# ------------------------------------------------------------
+# MODEL 10: AdaBoost Regressor (Adaptive Boosting)
+# ------------------------------------------------------------
+# Bagging/Random Forest train trees in PARALLEL (independent).
+# Boosting trains trees ONE AFTER ANOTHER, each one focusing on the mistakes
+# of the previous ones.
+#
+# AdaBoost.R2 steps:
+#   1. All houses start with the same weight
+#   2. Train a small tree, calculate the error for each house
+#   3. Houses with big errors get a HIGHER weight -> the next tree is trained
+#      on a sample where these houses appear more often
+#   4. Each tree also gets a "say" (estimator weight): better trees get more say
+#   5. Final prediction = weighted median of all tree predictions
+#
+# learning_rate shrinks the say of each tree (smaller = slower but safer).
+# It is sensitive to outliers because those houses keep getting higher weight.
+def train_adaboost(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 10: ADABOOST REGRESSOR")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(),
+                       AdaBoostRegressor(estimator=DecisionTreeRegressor(),
+                                         random_state=RANDOM_STATE))
+    param_grid = {
+        "regressor__model__n_estimators": [50, 100, 200],
+        "regressor__model__learning_rate": [0.01, 0.05, 0.1, 0.5],
+        "regressor__model__estimator__max_depth": [3, 5, 8],
+        "regressor__model__loss": ["linear", "square"],
+    }
+    search = tune_model_random("AdaBoost", model, param_grid, X_train, y_train, n_iter=12)
+    best_model = search.best_estimator_
+
+    ada = best_model.regressor_.named_steps["model"]
+    print("Number of trees:", len(ada.estimators_))
+    print("Say (weight) of first 5 trees:", np.round(ada.estimator_weights_[:5], 3))
+    print("Say (weight) of last 5 trees: ", np.round(ada.estimator_weights_[len(ada.estimators_) - 5:len(ada.estimators_)], 3))
+
+    # how the error changes as more trees are added (only for understanding,
+    # we did NOT use the test data to pick the number of trees)
+    preprocessor = best_model.regressor_.named_steps["preprocessor"]
+    X_train_ready = preprocessor.transform(X_train)
+    X_test_ready = preprocessor.transform(X_test)
+    train_errors = [rmse(y_train, np.expm1(p)) for p in ada.staged_predict(X_train_ready)]
+    test_errors = [rmse(y_test, np.expm1(p)) for p in ada.staged_predict(X_test_ready)]
+    print("Test RMSE after 1 tree: {:.2f} | after {} trees: {:.2f}".format(
+        test_errors[0], len(test_errors), test_errors[-1]))
+
+    plt.figure(figsize=(7, 4))
+    plt.plot(range(1, len(train_errors) + 1), train_errors, label="train")
+    plt.plot(range(1, len(test_errors) + 1), test_errors, label="test")
+    plt.xlabel("number of trees")
+    plt.ylabel("RMSE (lakhs)")
+    plt.title("AdaBoost: error vs number of trees")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(os.path.join(PLOT_FOLDER, "adaboost_error_vs_trees.png"))
+    plt.close()
+
+    show_feature_importance("AdaBoost", best_model)
+
+    evaluate_model("AdaBoost", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(search)
+    show_permutation_importance("AdaBoost", best_model, X_test, y_test)
+    save_model(best_model, "adaboost.pkl")
+    return best_model
+
+
+# ------------------------------------------------------------
+# SHAP values (for boosting models)
+# ------------------------------------------------------------
+# Feature importance tells which features matter overall, but not the
+# direction, and not why ONE house got its price.
+# SHAP (SHapley Additive exPlanations) splits every single prediction into
+# the contribution of each feature:
+#
+#   prediction = base value + shap(feature 1) + shap(feature 2) + ... + shap(feature n)
+#
+#   base value = average prediction over the train data
+#   shap > 0   = this feature pushed the price UP for this house
+#   shap < 0   = this feature pushed the price DOWN
+#
+# This is the closest thing to "weights" for a tree model. The difference:
+# in linear regression a feature has the SAME weight for every house,
+# in SHAP the contribution is DIFFERENT for every house.
+# Our models predict log(price), so SHAP values are in log(price) units too.
+def group_shap(shap_values, names):
+    # add up the SHAP values of one-hot columns, e.g. all location columns -> "location"
+    df = pd.DataFrame(shap_values, columns=[short_name(n) for n in names])
+    return df.T.groupby(level=0).sum().T
+
+
+def show_shap(name, model, X_test, sample_size=500):
+    sample = X_test.sample(min(sample_size, len(X_test)), random_state=RANDOM_STATE)
+    pipe = model.regressor_
+    booster = pipe.named_steps["model"]
+    sample_ready = pipe.named_steps["preprocessor"].transform(sample)
+    names = list(pipe.named_steps["preprocessor"].get_feature_names_out())
+
+    explainer = shap.TreeExplainer(booster)
+    shap_values = explainer.shap_values(sample_ready)
+    base_value = float(np.ravel(explainer.expected_value)[0])
+
+    shap_df = group_shap(shap_values, names)
+
+    # 1. overall importance = average of |shap| for each feature
+    mean_abs = shap_df.abs().mean().sort_values(ascending=False)
+    print("\nSHAP importance (average |effect| on log(price), {} test houses):".format(len(sample)))
+    for feature, value in mean_abs.items():
+        print("  {:<16} {:.4f}".format(feature, value))
+
+    # 2. direction: is a high value of the feature good or bad for price?
+    print("\nDirection (correlation between feature value and its SHAP value):")
+    for col in NUMERIC_COLS:
+        if col in shap_df.columns:
+            corr = np.corrcoef(sample[col].fillna(sample[col].median()), shap_df[col])[0, 1]
+            direction = "higher value -> higher price" if corr > 0 else "higher value -> lower price"
+            print("  {:<16} {:>6.2f}  ({})".format(col, corr, direction))
+
+    # 3. explain ONE house
+    contributions = shap_df.iloc[0].sort_values(key=abs, ascending=False)
+    print("\nExplaining one house:")
+    print(sample.iloc[[0]].round(2).to_string(index=False))
+    print("  Base value (average log price): {:.3f} -> {:.1f} lakhs".format(base_value, np.expm1(base_value)))
+    total = base_value
+    for feature, value in contributions.items():
+        total += value
+        print("   {:<16} {:+.3f}".format(feature, value))
+    print("  Sum = {:.3f} -> predicted price {:.1f} lakhs".format(total, np.expm1(total)))
+    print("  Model predict(): {:.1f} lakhs (same, SHAP adds up exactly)".format(
+        model.predict(sample.iloc[[0]])[0]))
+
+    # plots
+    plt.figure(figsize=(7, 4))
+    sns.barplot(x=mean_abs.values, y=mean_abs.index)
+    plt.title(name + ": SHAP importance")
+    plt.xlabel("mean |SHAP value| (log price)")
+    plt.tight_layout()
+    file_name = name.lower().replace(" ", "_") + "_shap_importance.png"
+    plt.savefig(os.path.join(PLOT_FOLDER, file_name))
+    plt.close()
+
+    # beeswarm plot: every dot is one house, colour = feature value
+    num_names = [n for n in names if n.startswith("num__")]
+    num_index = [names.index(n) for n in num_names]
+    plot_values = np.array(sample_ready, dtype=object)[:, num_index].astype(float)
+    shap.summary_plot(np.array(shap_values)[:, num_index], plot_values,
+                      feature_names=[n.replace("num__", "") for n in num_names], show=False)
+    plt.title(name + ": SHAP values for each house")
+    plt.tight_layout()
+    file_name = name.lower().replace(" ", "_") + "_shap_beeswarm.png"
+    plt.savefig(os.path.join(PLOT_FOLDER, file_name))
+    plt.close()
+
+
+# ------------------------------------------------------------
+# MODEL 11: Gradient Boosting Regressor
+# ------------------------------------------------------------
+# Like AdaBoost, trees are built one after another.
+# But instead of changing the weights of houses, each new tree
+# directly learns the ERRORS (residuals) of the model so far.
+#
+#   Step 0: F0 = average log(price)
+#   Step m: residual r = actual - F(m-1)          (what we still got wrong)
+#           train a small tree h(m) to predict r
+#           F(m) = F(m-1) + learning_rate * h(m)
+#   Final prediction = F0 + lr*h1 + lr*h2 + ... + lr*hM
+#
+# Why "gradient": for squared error, the residual is exactly the negative
+# gradient of the loss, so each tree is one step of gradient descent.
+# Small learning_rate + many trees = slower but more accurate.
+def train_gradient_boosting(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 11: GRADIENT BOOSTING REGRESSOR")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(), GradientBoostingRegressor(random_state=RANDOM_STATE))
+    param_grid = {
+        "regressor__model__n_estimators": [200, 400, 600],
+        "regressor__model__learning_rate": [0.03, 0.05, 0.1],
+        "regressor__model__max_depth": [3, 4, 5, 6],
+        "regressor__model__subsample": [0.8, 1.0],      # % of rows for each tree
+        "regressor__model__min_samples_leaf": [1, 5, 10],
+    }
+    search = tune_model_random("Gradient Boosting", model, param_grid, X_train, y_train, n_iter=12)
+    best_model = search.best_estimator_
+
+    gb = best_model.regressor_.named_steps["model"]
+    print("Starting value F0 = {:.3f} (log price) -> {:.1f} lakhs".format(
+        gb.init_.constant_[0][0], np.expm1(gb.init_.constant_[0][0])))
+
+    # error after each tree (only for understanding)
+    X_train_ready = best_model.regressor_.named_steps["preprocessor"].transform(X_train)
+    X_test_ready = best_model.regressor_.named_steps["preprocessor"].transform(X_test)
+    train_errors = [rmse(y_train, np.expm1(p)) for p in gb.staged_predict(X_train_ready)]
+    test_errors = [rmse(y_test, np.expm1(p)) for p in gb.staged_predict(X_test_ready)]
+    for n in [1, 10, 50, 100, len(test_errors)]:
+        print("  After {:>3} trees -> train RMSE {:6.2f} | test RMSE {:6.2f}".format(
+            n, train_errors[n - 1], test_errors[n - 1]))
+
+    plt.figure(figsize=(7, 4))
+    plt.plot(range(1, len(train_errors) + 1), train_errors, label="train")
+    plt.plot(range(1, len(test_errors) + 1), test_errors, label="test")
+    plt.xlabel("number of trees")
+    plt.ylabel("RMSE (lakhs)")
+    plt.title("Gradient Boosting: error vs number of trees")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(os.path.join(PLOT_FOLDER, "gradient_boosting_error_vs_trees.png"))
+    plt.close()
+
+    show_feature_importance("Gradient Boosting", best_model)
+    evaluate_model("Gradient Boosting", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(search)
+    show_shap("Gradient Boosting", best_model, X_test)
+    save_model(best_model, "gradient_boosting.pkl")
+    return best_model
+
+
+# ------------------------------------------------------------
+# MODEL 12: XGBoost (eXtreme Gradient Boosting)
+# ------------------------------------------------------------
+# Same idea as Gradient Boosting, with improvements:
+#   1. Uses the gradient AND the second derivative (hessian) of the loss
+#      -> better split decisions and leaf values
+#   2. Regularization is built into the objective:
+#        objective = loss + gamma * (number of leaves) + 0.5 * lambda * sum(leaf values^2)
+#      leaf value = - sum(gradients) / (sum(hessians) + lambda)
+#      gamma  -> a split is made only if it reduces the loss by more than gamma
+#      lambda -> shrinks leaf values (like Ridge)
+#   3. Can use random rows (subsample) and random columns (colsample_bytree)
+#   4. Fast and handles missing values by itself
+def train_xgboost(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 12: XGBOOST REGRESSOR")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(),
+                       XGBRegressor(random_state=RANDOM_STATE, n_jobs=1, tree_method="hist"))
+    param_grid = {
+        "regressor__model__n_estimators": [300, 600, 1000],
+        "regressor__model__learning_rate": [0.02, 0.05, 0.1],
+        "regressor__model__max_depth": [4, 6, 8],
+        "regressor__model__subsample": [0.7, 0.85, 1.0],
+        "regressor__model__colsample_bytree": [0.5, 0.7, 1.0],
+        "regressor__model__min_child_weight": [1, 3, 5],
+        "regressor__model__reg_lambda": [0.5, 1, 3],      # L2 on leaf values
+        "regressor__model__gamma": [0, 0.01, 0.05],      # minimum loss reduction to split
+    }
+    search = tune_model_random("XGBoost", model, param_grid, X_train, y_train, n_iter=15)
+    best_model = search.best_estimator_
+
+    show_feature_importance("XGBoost", best_model)
+    evaluate_model("XGBoost", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(search)
+    show_shap("XGBoost", best_model, X_test)
+    save_model(best_model, "xgboost.pkl")
+    return best_model
+
+
+# ------------------------------------------------------------
+# MODEL 13: LightGBM (Light Gradient Boosting Machine)
+# ------------------------------------------------------------
+# Also gradient boosting, made for speed:
+#   1. Histogram: numbers are put into bins (e.g. 255), and splits are
+#      searched only between bins -> much faster
+#   2. Leaf-wise growth: XGBoost grows the tree level by level,
+#      LightGBM always splits the leaf with the biggest error reduction.
+#      This gives better accuracy, but can overfit -> control with num_leaves
+#   3. GOSS: keeps rows with big errors, samples rows with small errors
+# num_leaves is the main setting (should be less than 2^max_depth).
+def train_lightgbm(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 13: LIGHTGBM REGRESSOR")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(),
+                       LGBMRegressor(random_state=RANDOM_STATE, n_jobs=1, verbose=-1))
+    param_grid = {
+        "regressor__model__n_estimators": [300, 600, 1000],
+        "regressor__model__learning_rate": [0.02, 0.05, 0.1],
+        "regressor__model__num_leaves": [15, 31, 63],
+        "regressor__model__min_child_samples": [5, 10, 20, 40],
+        "regressor__model__subsample": [0.7, 0.85, 1.0],
+        "regressor__model__subsample_freq": [1],
+        "regressor__model__colsample_bytree": [0.5, 0.7, 1.0],
+        "regressor__model__reg_lambda": [0, 1, 3],
+    }
+    search = tune_model_random("LightGBM", model, param_grid, X_train, y_train, n_iter=15)
+    best_model = search.best_estimator_
+
+    show_feature_importance("LightGBM", best_model)
+    print("(LightGBM's built-in importance counts how many times a feature is used for a split,")
+    print(" so features with many split points like sqft look bigger. SHAP below is more fair.)")
+    evaluate_model("LightGBM", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(search)
+    show_shap("LightGBM", best_model, X_test)
+    save_model(best_model, "lightgbm.pkl")
+    return best_model
+
+
 def show_removed_features(coef):
     removed = coef[coef["weight"] == 0]["feature"].tolist()
     print("\nFeatures removed (weight = 0):", len(removed), "out of", len(coef))
@@ -700,10 +1111,51 @@ def show_results():
     print("\n" + "=" * 60)
     print("MODEL COMPARISON")
     print("=" * 60)
-    df = pd.DataFrame(results)
+    new_df = pd.DataFrame(results)
+    path = os.path.join(RESULT_FOLDER, "model_comparison.csv")
+
+    # keep results of models which were not trained in this run
+    if os.path.exists(path):
+        old_df = pd.read_csv(path)
+        old_df = old_df[~old_df["Model"].isin(new_df["Model"])]
+        df = pd.concat([old_df, new_df], ignore_index=True)
+    else:
+        df = new_df
+
+    # keep the same order as the models in this file
+    order = ["Simple Linear Regression", "Multiple Linear Regression", "Ridge Regression",
+             "Lasso Regression", "ElasticNet Regression", "Decision Tree", "Random Forest",
+             "Bagging", "Extra Trees", "AdaBoost", "Gradient Boosting", "XGBoost",
+             "LightGBM"]
+    df["order"] = df["Model"].apply(lambda m: order.index(m) if m in order else 99)
+    df = df.sort_values("order").drop(columns="order")
+
     print(df.to_string(index=False))
-    df.to_csv(os.path.join(RESULT_FOLDER, "model_comparison.csv"), index=False)
-    print("\nSaved:", os.path.join(RESULT_FOLDER, "model_comparison.csv"))
+    df.to_csv(path, index=False)
+    print("\nSaved:", path)
+
+    plot_comparison(df)
+
+
+def plot_comparison(df):
+    # bar chart of test R2 and test RMSE for all models
+    fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+
+    df_r2 = df.sort_values("Test R2")
+    axes[0].barh(df_r2["Model"], df_r2["Train R2"], color="lightgray", label="Train")
+    axes[0].barh(df_r2["Model"], df_r2["Test R2"], height=0.5, label="Test")
+    axes[0].set_title("R2 score (higher is better)")
+    axes[0].legend()
+
+    df_rmse = df.sort_values("Test RMSE", ascending=False)
+    axes[1].barh(df_rmse["Model"], df_rmse["Test RMSE"], label="Test RMSE")
+    axes[1].plot(df_rmse["CV RMSE"], df_rmse["Model"], "ro", label="CV RMSE")
+    axes[1].set_title("RMSE in lakhs (lower is better)")
+    axes[1].legend()
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(PLOT_FOLDER, "model_comparison.png"))
+    plt.close()
 
 
 # ------------------------------------------------------------
@@ -712,16 +1164,29 @@ def show_results():
 if __name__ == "__main__":
     X_train, X_test, y_train, y_test = load_data()
 
-    train_simple_linear_regression(X_train, X_test, y_train, y_test)
-    mlr_model = train_multiple_linear_regression(X_train, X_test, y_train, y_test)
+    if 1 in RUN_PARTS:
+        train_simple_linear_regression(X_train, X_test, y_train, y_test)
+        train_multiple_linear_regression(X_train, X_test, y_train, y_test)
 
-    # Part 2
-    train_ridge(X_train, X_test, y_train, y_test, mlr_model)
-    train_lasso(X_train, X_test, y_train, y_test)
-    train_elastic_net(X_train, X_test, y_train, y_test)
+    if 2 in RUN_PARTS:
+        # Ridge compares its weights with the normal linear regression model
+        mlr_model = joblib.load(os.path.join(MODEL_FOLDER, "multiple_linear_regression.pkl"))
+        train_ridge(X_train, X_test, y_train, y_test, mlr_model)
+        train_lasso(X_train, X_test, y_train, y_test)
+        train_elastic_net(X_train, X_test, y_train, y_test)
 
-    # Part 3
-    train_decision_tree(X_train, X_test, y_train, y_test)
-    train_random_forest(X_train, X_test, y_train, y_test)
+    if 3 in RUN_PARTS:
+        train_decision_tree(X_train, X_test, y_train, y_test)
+        train_random_forest(X_train, X_test, y_train, y_test)
+
+    if 4 in RUN_PARTS:
+        train_bagging(X_train, X_test, y_train, y_test)
+        train_extra_trees(X_train, X_test, y_train, y_test)
+        train_adaboost(X_train, X_test, y_train, y_test)
+
+    if 5 in RUN_PARTS:
+        train_gradient_boosting(X_train, X_test, y_train, y_test)
+        train_xgboost(X_train, X_test, y_train, y_test)
+        train_lightgbm(X_train, X_test, y_train, y_test)
 
     show_results()
