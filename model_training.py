@@ -3,13 +3,14 @@
 # We start with simple models and slowly move to advanced ones.
 #
 # PART 1: Simple Linear Regression, Multiple Linear Regression
+# PART 2: Ridge, Lasso, ElasticNet (with GridSearchCV tuning)
 #
 # How every model is trained here:
 #   1. Load the train/test files made by feature_engineering.py
 #   2. Join the preprocessor + model in one Pipeline
 #   3. The model learns log(price), and predictions are converted back to price
-#   4. Check RMSE and R2 on train and test data
-#   5. Check with 5-fold cross validation
+#   4. Tune hyperparameters with GridSearchCV (5-fold CV on train data) if needed
+#   5. Check RMSE and R2 on train and test data
 #   6. Save the model in the models folder
 
 import os
@@ -22,9 +23,9 @@ import joblib
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.model_selection import KFold, cross_val_score
+from sklearn.model_selection import KFold, cross_val_score, GridSearchCV
 from sklearn.metrics import mean_squared_error, r2_score
-from sklearn.linear_model import LinearRegression
+from sklearn.linear_model import LinearRegression, Ridge, Lasso, ElasticNet
 
 from feature_engineering import build_preprocessor
 
@@ -128,6 +129,48 @@ def cross_validate(name, model, X_train, y_train):
     scores = -scores   # sklearn gives negative values, so we make them positive
     print("5-fold CV RMSE: {:.2f} (+/- {:.2f}) lakhs".format(scores.mean(), scores.std()))
     results[-1]["CV RMSE"] = round(scores.mean(), 2)
+
+
+def tune_model(name, model, param_grid, X_train, y_train):
+    # GridSearchCV tries every combination in param_grid.
+    # For each combination it does 5-fold cross validation on the TRAIN data
+    # and picks the one with the lowest RMSE.
+    # At the end it trains the best combination again on the full train data.
+    # (The test data is NOT used here, it is kept only for the final check.)
+    kfold = KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    grid = GridSearchCV(model, param_grid, cv=kfold,
+                        scoring="neg_root_mean_squared_error", n_jobs=-1)
+    grid.fit(X_train, y_train)
+
+    total = len(grid.cv_results_["params"])
+    print("Tried", total, "combinations x 5 folds =", total * 5, "fits")
+    print("Best parameters:", grid.best_params_)
+    print("Best CV RMSE: {:.2f} lakhs".format(-grid.best_score_))
+    return grid
+
+
+def save_cv_score(grid):
+    # adds the CV RMSE of the best parameters to the last row of results
+    results[-1]["CV RMSE"] = round(-grid.best_score_, 2)
+
+
+def plot_alpha_vs_error(name, grid, param_name):
+    # shows how the CV error changes when alpha changes
+    cv = pd.DataFrame(grid.cv_results_)
+    cv["alpha"] = cv["param_" + param_name].astype(float)
+    cv["cv_rmse"] = -cv["mean_test_score"]
+    cv = cv.groupby("alpha")["cv_rmse"].min().reset_index()
+
+    plt.figure(figsize=(7, 4))
+    plt.plot(cv["alpha"], cv["cv_rmse"], marker="o")
+    plt.xscale("log")
+    plt.xlabel("alpha (penalty strength)")
+    plt.ylabel("CV RMSE (lakhs)")
+    plt.title(name + ": alpha vs error")
+    plt.tight_layout()
+    file_name = name.lower().replace(" ", "_") + "_alpha_vs_error.png"
+    plt.savefig(os.path.join(PLOT_FOLDER, file_name))
+    plt.close()
 
 
 def save_model(model, file_name):
@@ -302,6 +345,137 @@ def train_multiple_linear_regression(X_train, X_test, y_train, y_test):
 
 
 # ------------------------------------------------------------
+# Why Ridge, Lasso and ElasticNet?
+# ------------------------------------------------------------
+# Normal linear regression only tries to reduce the error.
+# With 180 features, some weights can become too big just to fit the
+# training data (especially for locations with few houses).
+# These 3 models add a PENALTY for big weights:
+#
+#   Ridge      : error + alpha * sum(w^2)          (L2 penalty)
+#   Lasso      : error + alpha * sum(|w|)          (L1 penalty)
+#   ElasticNet : error + alpha * (l1_ratio * sum(|w|) + (1 - l1_ratio)/2 * sum(w^2))
+#
+# alpha = how strong the penalty is
+#   alpha = 0     -> same as normal linear regression
+#   alpha too big -> all weights become small, model is too simple (underfitting)
+# We find the best alpha using GridSearchCV.
+#
+# Note: the parameter names look like "regressor__model__alpha" because the model is
+# inside Pipeline (step "model") which is inside TransformedTargetRegressor ("regressor").
+
+
+# ------------------------------------------------------------
+# MODEL 3: Ridge Regression (L2)
+# ------------------------------------------------------------
+# Ridge makes all weights smaller but never exactly 0.
+# Good when many features are related to each other (like bhk and bath).
+# Closed form solution: w = (X^T X + alpha * I)^-1 X^T y
+def train_ridge(X_train, X_test, y_train, y_test, mlr_model):
+    print("\n" + "=" * 60)
+    print("MODEL 3: RIDGE REGRESSION")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(), Ridge())
+    param_grid = {"regressor__model__alpha": [0.01, 0.1, 0.3, 1, 3, 10, 30, 100]}
+
+    grid = tune_model("Ridge", model, param_grid, X_train, y_train)
+    best_model = grid.best_estimator_
+    plot_alpha_vs_error("Ridge Regression", grid, "regressor__model__alpha")
+
+    coef = show_linear_equation(best_model)
+    plot_coefficients("Ridge Regression", coef)
+    compare_weights_with_mlr(best_model, mlr_model)
+
+    evaluate_model("Ridge Regression", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(grid)
+    save_model(best_model, "ridge.pkl")
+    return best_model
+
+
+# ------------------------------------------------------------
+# MODEL 4: Lasso Regression (L1)
+# ------------------------------------------------------------
+# Lasso can make some weights EXACTLY 0, which means that feature is removed.
+# So it does feature selection automatically.
+# There is no direct formula, it is solved step by step (coordinate descent).
+# Our target is log(price) (small numbers), so alpha values are also small.
+def train_lasso(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 4: LASSO REGRESSION")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(), Lasso(max_iter=10000))
+    param_grid = {"regressor__model__alpha": [0.00003, 0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03]}
+
+    grid = tune_model("Lasso", model, param_grid, X_train, y_train)
+    best_model = grid.best_estimator_
+    plot_alpha_vs_error("Lasso Regression", grid, "regressor__model__alpha")
+
+    coef = show_linear_equation(best_model)
+    plot_coefficients("Lasso Regression", coef)
+    show_removed_features(coef)
+
+    evaluate_model("Lasso Regression", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(grid)
+    save_model(best_model, "lasso.pkl")
+    return best_model
+
+
+# ------------------------------------------------------------
+# MODEL 5: ElasticNet Regression (L1 + L2)
+# ------------------------------------------------------------
+# Mix of Ridge and Lasso.
+# l1_ratio = 1   -> same as Lasso
+# l1_ratio = 0   -> same as Ridge
+# Useful when features are related (Lasso alone may randomly keep one and drop the other)
+def train_elastic_net(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 5: ELASTICNET REGRESSION")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(), ElasticNet(max_iter=10000))
+    param_grid = {
+        "regressor__model__alpha": [0.0001, 0.0003, 0.001, 0.003, 0.01],
+        "regressor__model__l1_ratio": [0.1, 0.3, 0.5, 0.7, 0.9],
+    }
+
+    grid = tune_model("ElasticNet", model, param_grid, X_train, y_train)
+    best_model = grid.best_estimator_
+    plot_alpha_vs_error("ElasticNet Regression", grid, "regressor__model__alpha")
+
+    coef = show_linear_equation(best_model)
+    plot_coefficients("ElasticNet Regression", coef)
+    show_removed_features(coef)
+
+    evaluate_model("ElasticNet Regression", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(grid)
+    save_model(best_model, "elastic_net.pkl")
+    return best_model
+
+
+def compare_weights_with_mlr(ridge_model, mlr_model):
+    # shows how Ridge made the weights smaller compared to normal linear regression
+    ridge_w = ridge_model.regressor_.named_steps["model"].coef_
+    mlr_w = mlr_model.regressor_.named_steps["model"].coef_
+    print("\nSum of |weights|  -> Linear Regression: {:.2f} | Ridge: {:.2f}".format(
+        np.abs(mlr_w).sum(), np.abs(ridge_w).sum()))
+    print("Biggest |weight|  -> Linear Regression: {:.3f} | Ridge: {:.3f}".format(
+        np.abs(mlr_w).max(), np.abs(ridge_w).max()))
+    print("Ridge made the weights smaller (shrinkage), but none of them is 0")
+
+
+def show_removed_features(coef):
+    removed = coef[coef["weight"] == 0]["feature"].tolist()
+    print("\nFeatures removed (weight = 0):", len(removed), "out of", len(coef))
+    number_features = [f.replace("num__", "") for f in removed if f.startswith("num__")]
+    print("Number features removed:", number_features if number_features else "none")
+    location_features = [f for f in removed if "location" in f]
+    print("Location columns removed:", len(location_features))
+    print("Examples:", [f.replace("cat__location_", "") for f in location_features[:8]])
+
+
+# ------------------------------------------------------------
 # Comparison table
 # ------------------------------------------------------------
 def show_results():
@@ -321,6 +495,11 @@ if __name__ == "__main__":
     X_train, X_test, y_train, y_test = load_data()
 
     train_simple_linear_regression(X_train, X_test, y_train, y_test)
-    train_multiple_linear_regression(X_train, X_test, y_train, y_test)
+    mlr_model = train_multiple_linear_regression(X_train, X_test, y_train, y_test)
+
+    # Part 2
+    train_ridge(X_train, X_test, y_train, y_test, mlr_model)
+    train_lasso(X_train, X_test, y_train, y_test)
+    train_elastic_net(X_train, X_test, y_train, y_test)
 
     show_results()

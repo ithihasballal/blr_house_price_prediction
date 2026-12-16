@@ -1,3 +1,6 @@
 Model,Train RMSE,Test RMSE,Train R2,Test R2,CV RMSE
 Simple Linear Regression,66.01,72.71,0.669,0.65,65.92
 Multiple Linear Regression,56.21,63.94,0.76,0.729,57.85
+Ridge Regression,56.21,63.94,0.76,0.729,57.85
+Lasso Regression,56.31,64.17,0.759,0.727,57.88
+ElasticNet Regression,56.38,64.28,0.758,0.727,57.94
