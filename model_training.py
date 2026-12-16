@@ -4,6 +4,7 @@
 #
 # PART 1: Simple Linear Regression, Multiple Linear Regression
 # PART 2: Ridge, Lasso, ElasticNet (with GridSearchCV tuning)
+# PART 3: Decision Tree, Random Forest (feature importance instead of coefficients)
 #
 # How every model is trained here:
 #   1. Load the train/test files made by feature_engineering.py
@@ -23,9 +24,12 @@ import joblib
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.model_selection import KFold, cross_val_score, GridSearchCV
+from sklearn.model_selection import KFold, cross_val_score, GridSearchCV, RandomizedSearchCV
 from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.linear_model import LinearRegression, Ridge, Lasso, ElasticNet
+from sklearn.tree import DecisionTreeRegressor, plot_tree, export_text
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.inspection import permutation_importance
 
 from feature_engineering import build_preprocessor
 
@@ -147,6 +151,22 @@ def tune_model(name, model, param_grid, X_train, y_train):
     print("Best parameters:", grid.best_params_)
     print("Best CV RMSE: {:.2f} lakhs".format(-grid.best_score_))
     return grid
+
+
+def tune_model_random(name, model, param_grid, X_train, y_train, n_iter=20):
+    # RandomizedSearchCV -> same idea as GridSearchCV, but instead of trying
+    # ALL combinations, it tries only n_iter random combinations.
+    # Used for bigger models where trying everything takes too long.
+    kfold = KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    search = RandomizedSearchCV(model, param_grid, n_iter=n_iter, cv=kfold,
+                                scoring="neg_root_mean_squared_error",
+                                random_state=RANDOM_STATE, n_jobs=-1)
+    search.fit(X_train, y_train)
+
+    print("Tried", n_iter, "random combinations x 5 folds =", n_iter * 5, "fits")
+    print("Best parameters:", search.best_params_)
+    print("Best CV RMSE: {:.2f} lakhs".format(-search.best_score_))
+    return search
 
 
 def save_cv_score(grid):
@@ -465,6 +485,204 @@ def compare_weights_with_mlr(ridge_model, mlr_model):
     print("Ridge made the weights smaller (shrinkage), but none of them is 0")
 
 
+# ------------------------------------------------------------
+# Feature importance (for tree models)
+# ------------------------------------------------------------
+# Tree models don't have weights and bias like linear models.
+# Instead we can see which features the model used the most.
+#
+# 1. Feature importance (built-in, "impurity based"):
+#    Every time a tree splits on a feature, the error goes down a bit.
+#    Feature importance = total error reduction by that feature / total reduction of all.
+#    All importances add up to 1. It is calculated from the TRAIN data.
+#    It does NOT tell the direction (higher sqft -> higher or lower price?),
+#    only how much the model used it.
+#
+# 2. Permutation importance:
+#    Take the TEST data, shuffle one column randomly, and check how much the
+#    R2 score drops. If the score drops a lot, the model really needs that column.
+#    This is more reliable than built-in importance.
+def short_name(feature):
+    # "num__log_sqft" -> "log_sqft"
+    # "cat__location_whitefield" -> "location" (all location columns added together)
+    if feature.startswith("num__"):
+        return feature.replace("num__", "")
+    if feature.startswith("cat__location"):
+        return "location"
+    if feature.startswith("cat__area_type"):
+        return "area_type"
+    return feature
+
+
+def show_feature_importance(name, model):
+    tree_model = model.regressor_.named_steps["model"]
+    names = get_feature_names(model)
+
+    imp = pd.DataFrame({"feature": names, "importance": tree_model.feature_importances_})
+
+    # one-hot columns are added back together, so we see 1 value for "location"
+    imp["group"] = imp["feature"].apply(short_name)
+    grouped = imp.groupby("group")["importance"].sum().sort_values(ascending=False)
+
+    print("\nBuilt-in feature importance (adds up to 1):")
+    for feature, value in grouped.items():
+        print("  {:<16} {:.3f}  {}".format(feature, value, "#" * int(value * 50)))
+
+    print("\nTop 5 single locations:")
+    loc = imp[imp["feature"].str.startswith("cat__location")].sort_values("importance", ascending=False)
+    for i, row in loc.head(5).iterrows():
+        print("  {:<30} {:.4f}".format(row["feature"].replace("cat__location_", ""), row["importance"]))
+
+    plt.figure(figsize=(7, 4))
+    sns.barplot(x=grouped.values, y=grouped.index)
+    plt.title(name + ": feature importance")
+    plt.xlabel("importance")
+    plt.tight_layout()
+    file_name = name.lower().replace(" ", "_") + "_feature_importance.png"
+    plt.savefig(os.path.join(PLOT_FOLDER, file_name))
+    plt.close()
+    return grouped
+
+
+def show_permutation_importance(name, model, X_test, y_test):
+    # the full model (with preprocessing) is used, so we shuffle the
+    # original columns like "location" and "log_sqft" directly
+    result = permutation_importance(model, X_test, y_test, scoring="r2",
+                                    n_repeats=5, random_state=RANDOM_STATE, n_jobs=-1)
+    perm = pd.DataFrame({
+        "feature": X_test.columns,
+        "drop_in_r2": result.importances_mean,
+        "std": result.importances_std,
+    }).sort_values("drop_in_r2", ascending=False)
+
+    print("\nPermutation importance (drop in test R2 when column is shuffled):")
+    print(perm.round(4).to_string(index=False))
+
+    plt.figure(figsize=(7, 4))
+    plt.barh(perm["feature"], perm["drop_in_r2"], xerr=perm["std"])
+    plt.gca().invert_yaxis()
+    plt.title(name + ": permutation importance (test data)")
+    plt.xlabel("drop in R2")
+    plt.tight_layout()
+    file_name = name.lower().replace(" ", "_") + "_permutation_importance.png"
+    plt.savefig(os.path.join(PLOT_FOLDER, file_name))
+    plt.close()
+    return perm
+
+
+# ------------------------------------------------------------
+# MODEL 6: Decision Tree Regressor
+# ------------------------------------------------------------
+# How it works:
+#   The tree asks yes/no questions like "is log_sqft <= 7.2 ?"
+#   At every step it tries all features and all split points and picks the
+#   split which reduces the squared error (MSE) the most:
+#       error after split = (n_left * MSE_left + n_right * MSE_right) / n
+#   It keeps splitting until it reaches max_depth or a leaf has too few houses.
+#   Prediction = AVERAGE log(price) of the training houses in that leaf.
+#
+# Problem: a deep tree can memorise the train data (overfitting).
+# So we tune max_depth and min_samples_leaf.
+# Trees don't need scaling, but scaled data doesn't change the result.
+def train_decision_tree(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 6: DECISION TREE REGRESSOR")
+    print("=" * 60)
+
+    # first: a tree with no limits, to see overfitting
+    full_tree = make_model(build_preprocessor(), DecisionTreeRegressor(random_state=RANDOM_STATE))
+    full_tree.fit(X_train, y_train)
+    tree = full_tree.regressor_.named_steps["model"]
+    print("Tree with NO limits -> depth:", tree.get_depth(), "| leaves:", tree.get_n_leaves())
+    print("Train R2: {:.3f} | Test R2: {:.3f}".format(
+        r2_score(y_train, full_tree.predict(X_train)), r2_score(y_test, full_tree.predict(X_test))))
+    print("-> it almost memorises the train data, this is overfitting\n")
+
+    # now tune it
+    model = make_model(build_preprocessor(), DecisionTreeRegressor(random_state=RANDOM_STATE))
+    param_grid = {
+        "regressor__model__max_depth": [5, 8, 10, 12, 15, 20],
+        "regressor__model__min_samples_leaf": [1, 3, 5, 10, 20],
+    }
+    grid = tune_model("Decision Tree", model, param_grid, X_train, y_train)
+    best_model = grid.best_estimator_
+
+    tree = best_model.regressor_.named_steps["model"]
+    print("Tuned tree -> depth:", tree.get_depth(), "| leaves:", tree.get_n_leaves())
+
+    # the first 3 levels of the tree as text rules
+    names = list(get_feature_names(best_model))
+    print("\nFirst 3 levels of the tree (value = predicted log(price)):")
+    print(export_text(tree, feature_names=names, max_depth=2, decimals=2))
+    print("Note: numbers are scaled values, e.g. log_sqft <= 0.5 means 'above average size' or not")
+
+    # picture of the first 3 levels
+    plt.figure(figsize=(20, 8))
+    plot_tree(tree, feature_names=names, max_depth=2, filled=True, fontsize=9, impurity=False)
+    plt.title("Decision Tree (first 3 levels)")
+    plt.savefig(os.path.join(PLOT_FOLDER, "decision_tree_structure.png"))
+    plt.close()
+
+    show_feature_importance("Decision Tree", best_model)
+
+    evaluate_model("Decision Tree", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(grid)
+    show_permutation_importance("Decision Tree", best_model, X_test, y_test)
+    save_model(best_model, "decision_tree.pkl")
+    return best_model
+
+
+# ------------------------------------------------------------
+# MODEL 7: Random Forest Regressor
+# ------------------------------------------------------------
+# How it works (Bagging + random features):
+#   1. Make many trees (n_estimators)
+#   2. Each tree is trained on a random sample of the train data, taken
+#      WITH replacement (bootstrap) -> every tree sees slightly different data
+#   3. At every split, each tree can only use a random subset of features
+#      (max_features) -> trees become different from each other
+#   4. Prediction = AVERAGE of all trees
+#
+# One tree makes big mistakes (high variance). Many different trees make
+# different mistakes, and averaging cancels many of them.
+def train_random_forest(X_train, X_test, y_train, y_test):
+    print("\n" + "=" * 60)
+    print("MODEL 7: RANDOM FOREST REGRESSOR")
+    print("=" * 60)
+
+    model = make_model(build_preprocessor(), RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=-1))
+    param_grid = {
+        "regressor__model__n_estimators": [100, 200, 300],
+        "regressor__model__max_depth": [None, 10, 20, 30],
+        "regressor__model__min_samples_leaf": [1, 2, 4],
+        "regressor__model__max_features": [0.3, 0.5, 1.0],
+    }
+    # 3 x 4 x 3 x 3 = 108 combinations, too many -> try 15 random ones
+    search = tune_model_random("Random Forest", model, param_grid, X_train, y_train, n_iter=15)
+    best_model = search.best_estimator_
+
+    forest = best_model.regressor_.named_steps["model"]
+    depths = [t.get_depth() for t in forest.estimators_]
+    print("Number of trees:", len(forest.estimators_), "| average depth: {:.1f}".format(np.mean(depths)))
+
+    # show how averaging works for one test house
+    one_house = X_test.iloc[[0]]
+    one_house_ready = best_model.regressor_.named_steps["preprocessor"].transform(one_house)
+    tree_preds = np.expm1([t.predict(one_house_ready)[0] for t in forest.estimators_])
+    print("\nExample - first test house (actual price: {:.1f} lakhs)".format(y_test.iloc[0]))
+    print("  First 5 trees predict:", np.round(tree_preds[:5], 1))
+    print("  Lowest tree: {:.1f} | Highest tree: {:.1f}".format(tree_preds.min(), tree_preds.max()))
+    print("  Forest prediction (average of all trees): {:.1f} lakhs".format(best_model.predict(one_house)[0]))
+
+    show_feature_importance("Random Forest", best_model)
+
+    evaluate_model("Random Forest", best_model, X_train, X_test, y_train, y_test)
+    save_cv_score(search)
+    show_permutation_importance("Random Forest", best_model, X_test, y_test)
+    save_model(best_model, "random_forest.pkl")
+    return best_model
+
+
 def show_removed_features(coef):
     removed = coef[coef["weight"] == 0]["feature"].tolist()
     print("\nFeatures removed (weight = 0):", len(removed), "out of", len(coef))
@@ -501,5 +719,9 @@ if __name__ == "__main__":
     train_ridge(X_train, X_test, y_train, y_test, mlr_model)
     train_lasso(X_train, X_test, y_train, y_test)
     train_elastic_net(X_train, X_test, y_train, y_test)
+
+    # Part 3
+    train_decision_tree(X_train, X_test, y_train, y_test)
+    train_random_forest(X_train, X_test, y_train, y_test)
 
     show_results()
